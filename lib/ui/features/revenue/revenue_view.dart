@@ -194,11 +194,11 @@ class RevenueView extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            const Row(
               children: [
-                const Icon(Icons.bar_chart, color: FccTheme.primaryGreen),
-                const SizedBox(width: 6),
-                const Expanded(
+                Icon(Icons.bar_chart, color: FccTheme.primaryGreen),
+                SizedBox(width: 6),
+                Expanded(
                   child: Text(
                     'Sales Trend',
                     style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
