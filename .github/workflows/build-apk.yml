@@ -1,0 +1,73 @@
+name: Build FCC Admin Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter 3.27.4
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Gradle Wrapper
+        working-directory: android
+        run: |
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            flutter create --platforms=android --org com.fcc --project-name fcc_admin_app /tmp/fcc_tmpl
+            cp -f /tmp/fcc_tmpl/android/gradlew /tmp/fcc_tmpl/android/gradlew.bat .
+            mkdir -p gradle/wrapper
+            cp -f /tmp/fcc_tmpl/android/gradle/wrapper/gradle-wrapper.jar gradle/wrapper/
+          fi
+          chmod +x gradlew
+
+      - name: Install Dart/Flutter dependencies
+        run: flutter pub get
+
+      - name: Run static analysis
+        run: flutter analyze
+
+      - name: Run unit and widget tests
+        run: flutter test
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Prepare downloadable APK artifact
+        run: cp build/app/outputs/flutter-apk/app-release.apk FCC-Admin.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FCC-Admin-APK
+          path: FCC-Admin.apk
+          retention-days: 90
+
+      - name: Publish APK Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: FCC Admin Android App (Latest)
+          body: Direct installable Android APK for Fresh Chicken Center Admin Panel with always-on order ringtone alerts.
+          files: FCC-Admin.apk
+          make_latest: true
