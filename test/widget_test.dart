@@ -178,6 +178,8 @@ void main() {
     a11yHandle.dispose();
 
     // Accept the ringing order -> patches status to 'preparing' & stops ringing banner
+    await tester.ensureVisible(find.text('Accept Order'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Accept Order'));
     await tester.pumpAndSettle();
 
