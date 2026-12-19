@@ -14,7 +14,7 @@ object AdminConfig {
     const val KEY_LAST_RECONCILE_MS = "last_reconcile_ms"
 
     const val CHANNEL_MONITOR_ID = "fcc_admin_monitor_service"
-    const val CHANNEL_ALARM_ID = "fcc_admin_order_alarm_v2"
+    const val CHANNEL_ALARM_ID = "fcc_admin_order_alarm_v3"
     const val MONITOR_NOTIFICATION_ID = 1001
     const val ALARM_NOTIFICATION_ID = 1002
 
@@ -22,10 +22,17 @@ object AdminConfig {
     const val ACTION_STOP_MONITOR = "com.fcc.admin.action.STOP_MONITOR"
     const val ACTION_POLL_NOW = "com.fcc.admin.action.POLL_NOW"
     const val ACTION_TEST_RING = "com.fcc.admin.action.TEST_RING"
+    const val ACTION_SCHEDULED_TEST_CALL = "com.fcc.admin.action.SCHEDULED_TEST_CALL"
     const val ACTION_SILENCE_RING = "com.fcc.admin.action.SILENCE_RING"
     const val ACTION_ACCEPT_ORDERS = "com.fcc.admin.action.ACCEPT_ORDERS"
     const val ACTION_SYNC_CONFIG = "com.fcc.admin.action.SYNC_CONFIG"
     const val EXTRA_ORDER_IDS = "extra_order_ids"
+    const val EXTRA_ORDER_TITLE = "extra_order_title"
+    const val EXTRA_ORDER_CUSTOMER = "extra_order_customer"
+    const val EXTRA_ORDER_AREA = "extra_order_area"
+    const val EXTRA_ORDER_ITEMS = "extra_order_items"
+    const val EXTRA_ORDER_AMOUNT = "extra_order_amount"
+    const val EXTRA_IS_TEST = "extra_is_test"
 
     const val BROADCAST_STATE_CHANGED = "com.fcc.admin.STATE_CHANGED"
 }

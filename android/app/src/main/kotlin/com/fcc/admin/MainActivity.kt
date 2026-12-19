@@ -2,6 +2,9 @@ package com.fcc.admin
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlarmManager
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -31,6 +35,11 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+
         val filter = IntentFilter(AdminConfig.BROADCAST_STATE_CHANGED)
         ContextCompat.registerReceiver(this, stateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
@@ -39,6 +48,11 @@ class MainActivity : FlutterActivity() {
             startMonitorService(AdminConfig.ACTION_START_MONITOR)
         }
         requestNotificationPermissionIfNeeded()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        eventSink?.success(buildStateMap())
     }
 
     override fun onDestroy() {
@@ -78,6 +92,11 @@ class MainActivity : FlutterActivity() {
                         startMonitorService(AdminConfig.ACTION_TEST_RING)
                         result.success(true)
                     }
+                    "scheduleDelayedTestCall" -> {
+                        val delaySec = call.argument<Int>("delaySeconds") ?: 5
+                        scheduleDelayedTestCall(delaySec)
+                        result.success(true)
+                    }
                     "silenceCurrentRing" -> {
                         val orderIds = call.argument<List<String>>("orderIds") ?: emptyList()
                         startMonitorService(AdminConfig.ACTION_SILENCE_RING, ArrayList(orderIds))
@@ -95,6 +114,10 @@ class MainActivity : FlutterActivity() {
                     }
                     "requestBatteryOptimization" -> {
                         requestIgnoreBatteryOptimizations()
+                        result.success(true)
+                    }
+                    "requestFullScreenIntentPermission" -> {
+                        requestFullScreenIntentPermission()
                         result.success(true)
                     }
                     "requestNotificationPermission" -> {
@@ -131,6 +154,29 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun scheduleDelayedTestCall(delaySeconds: Int) {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(this, WakePollReceiver::class.java).apply {
+                action = AdminConfig.ACTION_SCHEDULED_TEST_CALL
+            }
+            val pi = PendingIntent.getBroadcast(
+                this,
+                402,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val triggerAt = SystemClock.elapsedRealtime() + (delaySeconds.coerceIn(2, 30) * 1000L)
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun hasNotificationPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -156,6 +202,37 @@ class MainActivity : FlutterActivity() {
             pm.isIgnoringBatteryOptimizations(packageName)
         } catch (_: Exception) {
             true
+        }
+    }
+
+    private fun canUseFullScreenIntentCompat(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.canUseFullScreenIntent() ?: true
+            } catch (_: Exception) {
+                true
+            }
+        } else {
+            true
+        }
+    }
+
+    private fun requestFullScreenIntentPermission() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+                return
+            }
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
         }
     }
 
@@ -192,6 +269,8 @@ class MainActivity : FlutterActivity() {
             "unacceptedOrderIds" to MonitorStateHolder.unacceptedOrderIds,
             "hasNotifPermission" to hasNotificationPermission(),
             "isBatteryIgnored" to isIgnoringBatteryOptimizations(),
+            "canUseFullScreenIntent" to canUseFullScreenIntentCompat(),
+            "alarmVolumeZero" to MonitorStateHolder.alarmVolumeZero,
             "lastError" to MonitorStateHolder.lastError
         )
     }

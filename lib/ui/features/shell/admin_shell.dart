@@ -168,12 +168,18 @@ class _AdminShellState extends State<AdminShell> {
                   onAccept: _acceptFirstRingingOrder,
                   onSilence: () => widget.ringController.silenceCurrentRing(),
                 ),
-              if (!ringState.hasNotifPermission || !ringState.isBatteryIgnored)
+              if (!ringState.hasNotifPermission ||
+                  !ringState.isBatteryIgnored ||
+                  !ringState.canUseFullScreenIntent ||
+                  ringState.alarmVolumeZero)
                 _BackgroundSetupBanner(
                   hasNotif: ringState.hasNotifPermission,
                   batteryIgnored: ringState.isBatteryIgnored,
+                  fullScreenAllowed: ringState.canUseFullScreenIntent,
+                  alarmVolumeZero: ringState.alarmVolumeZero,
                   onEnableNotif: () => widget.ringController.requestNotificationPermission(),
                   onDisableBatteryOpt: () => widget.ringController.requestBatteryOptimization(),
+                  onEnableFullScreen: () => widget.ringController.requestFullScreenIntentPermission(),
                 ),
               Expanded(
                 child: IndexedStack(
@@ -307,7 +313,7 @@ class _AdminShellState extends State<AdminShell> {
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.volume_up_outlined, color: FccTheme.primaryGreen),
                   title: const Text('Test Ringtone (3 sec)', style: TextStyle(fontWeight: FontWeight.w700)),
-                  subtitle: const Text('Plays alarm sound & vibration cleanly'),
+                  subtitle: const Text('Plays alarm sound & vibration immediately'),
                   trailing: FilledButton(
                     style: FilledButton.styleFrom(backgroundColor: FccTheme.primaryGreen),
                     onPressed: () {
@@ -319,20 +325,54 @@ class _AdminShellState extends State<AdminShell> {
                 ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.phone_in_talk_outlined, color: FccTheme.primaryGreen),
+                  title: const Text('Test Locked-Screen Call (5s)', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text('Tap, then turn phone screen OFF to test lock-screen ringing'),
+                  trailing: FilledButton(
+                    style: FilledButton.styleFrom(backgroundColor: FccTheme.deepForest),
+                    onPressed: () async {
+                      await widget.ringController.scheduleDelayedTestCall(delaySeconds: 5);
+                      if (sCtx.mounted) Navigator.pop(sCtx);
+                      _showSnack('Turn phone screen OFF now — call alert will ring in 5s!');
+                    },
+                    child: const Text('Test 5s'),
+                  ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
                   leading: Icon(
                     st.isBatteryIgnored ? Icons.verified_user_outlined : Icons.battery_alert,
                     color: st.isBatteryIgnored ? FccTheme.primaryGreen : FccTheme.gold,
                   ),
-                  title: const Text('Closed-App Background Monitoring', style: TextStyle(fontWeight: FontWeight.w700)),
+                  title: const Text('Screen-Off Background Monitoring', style: TextStyle(fontWeight: FontWeight.w700)),
                   subtitle: Text(
                     st.isBatteryIgnored
-                        ? 'Battery optimization unrestricted — ready when app is closed'
-                        : 'Tap Allow so Android does not pause background ring alerts when closed',
+                        ? 'Battery optimization unrestricted — runs even when screen is off'
+                        : 'Tap Allow so Android keeps polling when screen is off or closed',
                   ),
                   trailing: st.isBatteryIgnored
                       ? const Chip(label: Text('Ready'))
                       : OutlinedButton(
                           onPressed: () => widget.ringController.requestBatteryOptimization(),
+                          child: const Text('Allow'),
+                        ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    st.canUseFullScreenIntent ? Icons.fullscreen : Icons.phonelink_lock_outlined,
+                    color: st.canUseFullScreenIntent ? FccTheme.primaryGreen : FccTheme.gold,
+                  ),
+                  title: const Text('Full-Screen Lock-Screen Call Alert', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: Text(
+                    st.canUseFullScreenIntent
+                        ? 'Allowed — wakes locked screen like an incoming phone call'
+                        : 'Tap Allow on Android 14+ to show incoming order call over lock screen',
+                  ),
+                  trailing: st.canUseFullScreenIntent
+                      ? const Chip(label: Text('Ready'))
+                      : OutlinedButton(
+                          onPressed: () => widget.ringController.requestFullScreenIntentPermission(),
                           child: const Text('Allow'),
                         ),
                 ),
@@ -417,17 +457,26 @@ class _BackgroundSetupBanner extends StatelessWidget {
   const _BackgroundSetupBanner({
     required this.hasNotif,
     required this.batteryIgnored,
+    required this.fullScreenAllowed,
+    required this.alarmVolumeZero,
     required this.onEnableNotif,
     required this.onDisableBatteryOpt,
+    required this.onEnableFullScreen,
   });
 
   final bool hasNotif;
   final bool batteryIgnored;
+  final bool fullScreenAllowed;
+  final bool alarmVolumeZero;
   final VoidCallback onEnableNotif;
   final VoidCallback onDisableBatteryOpt;
+  final VoidCallback onEnableFullScreen;
 
   @override
   Widget build(BuildContext context) {
+    final msg = alarmVolumeZero && hasNotif && batteryIgnored && fullScreenAllowed
+        ? 'Your phone Alarm & Ring volumes are at 0 — turn up volume to hear order calls!'
+        : 'Enable permissions so orders ring and wake locked screens like a call:';
     return Container(
       width: double.infinity,
       color: FccTheme.goldBg,
@@ -437,9 +486,9 @@ class _BackgroundSetupBanner extends StatelessWidget {
         runSpacing: 6,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          const Text(
-            'Enable permissions so orders ring loudly even when app is closed:',
-            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: FccTheme.darkText),
+          Text(
+            msg,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: FccTheme.darkText),
           ),
           if (!hasNotif)
             TextButton(
@@ -455,6 +504,16 @@ class _BackgroundSetupBanner extends StatelessWidget {
               ),
               onPressed: onDisableBatteryOpt,
               child: const Text('Allow Background'),
+            ),
+          if (!fullScreenAllowed)
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: FccTheme.primaryGreen,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              ),
+              onPressed: onEnableFullScreen,
+              child: const Text('Allow Lock-Screen Call'),
             ),
         ],
       ),

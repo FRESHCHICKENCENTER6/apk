@@ -1,6 +1,10 @@
 package com.fcc.admin
 
+import java.util.concurrent.ConcurrentHashMap
+
 object MonitorStateHolder {
+    val pendingAcceptUntilMs = ConcurrentHashMap<String, Long>()
+
     @Volatile
     var isServiceRunning: Boolean = false
 
@@ -24,4 +28,7 @@ object MonitorStateHolder {
 
     @Volatile
     var lastError: String? = null
+
+    @Volatile
+    var alarmVolumeZero: Boolean = false
 }

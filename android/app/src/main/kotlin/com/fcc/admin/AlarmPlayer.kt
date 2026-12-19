@@ -2,6 +2,8 @@ package com.fcc.admin
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
@@ -17,27 +19,47 @@ class AlarmPlayer(private val context: Context) {
     private var testStopRunnable: Runnable? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
+    private var focusRequest: AudioFocusRequest? = null
 
     @Volatile
     var isPlaying: Boolean = false
         private set
 
+    @Volatile
+    var isTestMode: Boolean = false
+        private set
+
     @Synchronized
-    fun startLooping() {
+    fun startLooping(testMode: Boolean = false) {
         cancelScheduledStop()
-        if (isPlaying && mediaPlayer?.isPlaying == true) return
+        if (isPlaying && mediaPlayer?.isPlaying == true) {
+            isTestMode = testMode
+            return
+        }
         stopAudioOnly()
 
+        isTestMode = testMode
         acquireWakeLock()
+        requestAudioFocus()
         startVibration(loop = true)
 
         try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val alarmVol = audioManager?.getStreamVolume(AudioManager.STREAM_ALARM) ?: 1
+            val ringVol = audioManager?.getStreamVolume(AudioManager.STREAM_RING) ?: 1
+            val usage = if (alarmVol <= 0 && ringVol > 0) {
+                AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+            } else {
+                AudioAttributes.USAGE_ALARM
+            }
+
             val player = MediaPlayer()
             val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setUsage(usage)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
             player.setAudioAttributes(attrs)
+            player.setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
             player.setVolume(1.0f, 1.0f)
 
             val afd = context.resources.openRawResourceFd(R.raw.order_ring)
@@ -45,8 +67,8 @@ class AlarmPlayer(private val context: Context) {
                 player.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
                 afd.close()
             } else {
-                val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 player.setDataSource(context, fallbackUri)
             }
             player.isLooping = true
@@ -56,14 +78,18 @@ class AlarmPlayer(private val context: Context) {
             isPlaying = true
         } catch (_: Exception) {
             isPlaying = false
+            abandonAudioFocus()
             releaseWakeLock()
         }
     }
 
     @Synchronized
-    fun playTestBurst(durationMs: Long = 3000L) {
-        startLooping()
-        val stopTask = Runnable { stop() }
+    fun playTestBurst(durationMs: Long = 3500L, onStopped: (() -> Unit)? = null) {
+        startLooping(testMode = true)
+        val stopTask = Runnable {
+            stop()
+            onStopped?.invoke()
+        }
         testStopRunnable = stopTask
         mainHandler.postDelayed(stopTask, durationMs)
     }
@@ -73,8 +99,20 @@ class AlarmPlayer(private val context: Context) {
         cancelScheduledStop()
         stopAudioOnly()
         stopVibration()
+        abandonAudioFocus()
         releaseWakeLock()
         isPlaying = false
+        isTestMode = false
+    }
+
+    fun isAlarmStreamZero(): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+            am.getStreamVolume(AudioManager.STREAM_ALARM) <= 0 &&
+                am.getStreamVolume(AudioManager.STREAM_RING) <= 0
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun cancelScheduledStop() {
@@ -92,6 +130,42 @@ class AlarmPlayer(private val context: Context) {
         } catch (_: Exception) {
         } finally {
             mediaPlayer = null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestAudioFocus() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .build()
+                focusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                am.requestAudioFocus(null, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun abandonAudioFocus() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+                focusRequest = null
+            } else {
+                am.abandonAudioFocus(null)
+            }
+        } catch (_: Exception) {
         }
     }
 

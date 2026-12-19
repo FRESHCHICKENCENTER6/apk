@@ -1,7 +1,7 @@
 name: fcc_admin_app
 description: Fresh Chicken Center — Native Android Admin App with Always-On Order Ring Alerts
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

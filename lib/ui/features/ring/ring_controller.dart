@@ -45,6 +45,9 @@ class RingController extends ChangeNotifier {
 
   Future<void> testRing() => _bridge.testRing();
 
+  Future<void> scheduleDelayedTestCall({int delaySeconds = 5}) =>
+      _bridge.scheduleDelayedTestCall(delaySeconds: delaySeconds);
+
   Future<void> silenceCurrentRing() async {
     final ids = _state.ringingOrderIds.isNotEmpty
         ? _state.ringingOrderIds
@@ -74,6 +77,9 @@ class RingController extends ChangeNotifier {
   Future<void> triggerPollNow() => _bridge.triggerPollNow();
 
   Future<void> requestBatteryOptimization() => _bridge.requestBatteryOptimization();
+
+  Future<void> requestFullScreenIntentPermission() =>
+      _bridge.requestFullScreenIntentPermission();
 
   Future<void> requestNotificationPermission() async {
     final granted = await _bridge.requestNotificationPermission();

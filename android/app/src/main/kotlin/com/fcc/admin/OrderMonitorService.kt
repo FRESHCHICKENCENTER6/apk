@@ -1,5 +1,6 @@
 package com.fcc.admin
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import org.json.JSONArray
@@ -36,6 +40,8 @@ class OrderMonitorService : Service() {
     private var scheduler: ScheduledExecutorService? = null
     private val pollInFlight = AtomicBoolean(false)
     private val shownHeadsUpIds = mutableSetOf<String>()
+    private var serviceCpuLock: PowerManager.WakeLock? = null
+    private var lastNotifiedRingBatchKey: String = ""
 
     data class PendingRingOrder(
         val id: String,
@@ -65,12 +71,12 @@ class OrderMonitorService : Service() {
 
         ensureChannels()
         MonitorStateHolder.ringEnabled = isRingEnabled()
+        MonitorStateHolder.alarmVolumeZero = alarmPlayer.isAlarmStreamZero()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
 
-        // Must enter foreground immediately on every start command (Android 12/14 compliance)
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else {
@@ -86,8 +92,11 @@ class OrderMonitorService : Service() {
 
         when (action) {
             AdminConfig.ACTION_STOP_MONITOR -> {
+                cancelWakePollAlarm()
+                releaseServiceCpuLock()
                 alarmPlayer.stop()
                 notifManager.cancel(AdminConfig.ALARM_NOTIFICATION_ID)
+                lastNotifiedRingBatchKey = ""
                 MonitorStateHolder.isRinging = false
                 MonitorStateHolder.isServiceRunning = false
                 MonitorStateHolder.ringingOrderIds = emptyList()
@@ -101,32 +110,63 @@ class OrderMonitorService : Service() {
                 silenceOrders(extraIds ?: MonitorStateHolder.unacceptedOrderIds)
                 alarmPlayer.stop()
                 notifManager.cancel(AdminConfig.ALARM_NOTIFICATION_ID)
+                lastNotifiedRingBatchKey = ""
                 MonitorStateHolder.isRinging = false
                 MonitorStateHolder.ringingOrderIds = emptyList()
                 MonitorStateHolder.ringingOrderSummary = ""
                 broadcastState()
-                ensurePollLoopRunning()
+                ensureServiceKeepAlive()
                 return START_STICKY
             }
             AdminConfig.ACTION_TEST_RING -> {
-                alarmPlayer.playTestBurst(3000L)
+                MonitorStateHolder.alarmVolumeZero = alarmPlayer.isAlarmStreamZero()
+                alarmPlayer.playTestBurst(3500L) {
+                    MonitorStateHolder.alarmVolumeZero = alarmPlayer.isAlarmStreamZero()
+                    broadcastState()
+                }
                 MonitorStateHolder.ringEnabled = isRingEnabled()
                 broadcastState()
-                ensurePollLoopRunning()
+                ensureServiceKeepAlive()
+                return START_STICKY
+            }
+            AdminConfig.ACTION_SCHEDULED_TEST_CALL -> {
+                // Triggered 5s later (even when phone screen is off) to test call-style lock-screen alert
+                MonitorStateHolder.alarmVolumeZero = alarmPlayer.isAlarmStreamZero()
+                wakeScreenForIncomingOrder()
+                alarmPlayer.startLooping(testMode = true)
+                MonitorStateHolder.isRinging = true
+                MonitorStateHolder.ringingOrderSummary = "Test Lock-Screen Call Alert"
+
+                val testOrder = PendingRingOrder(
+                    id = "test_call_preview",
+                    customerName = "Test Customer (Preview)",
+                    area = "Shaniwar Peth, Solapur",
+                    totalAmount = 290.0,
+                    itemsSummary = "Curry Cut (1kg) — Screen-Off Alarm Test"
+                )
+                notifManager.notify(
+                    AdminConfig.ALARM_NOTIFICATION_ID,
+                    buildAlarmNotification(listOf(testOrder), ringActive = true, isTest = true)
+                )
+                launchIncomingCallActivityIfPossible(testOrder, listOf("test_call_preview"), isTest = true)
+                broadcastState()
+                ensureServiceKeepAlive()
                 return START_STICKY
             }
             AdminConfig.ACTION_SYNC_CONFIG -> {
                 val enabled = isRingEnabled()
                 MonitorStateHolder.ringEnabled = enabled
+                MonitorStateHolder.alarmVolumeZero = alarmPlayer.isAlarmStreamZero()
                 if (!enabled) {
                     alarmPlayer.stop()
                     notifManager.cancel(AdminConfig.ALARM_NOTIFICATION_ID)
+                    lastNotifiedRingBatchKey = ""
                     MonitorStateHolder.isRinging = false
                     MonitorStateHolder.ringingOrderIds = emptyList()
                     MonitorStateHolder.ringingOrderSummary = ""
                 }
                 broadcastState()
-                ensurePollLoopRunning()
+                ensureServiceKeepAlive()
                 triggerAsyncPoll()
                 return START_STICKY
             }
@@ -140,17 +180,18 @@ class OrderMonitorService : Service() {
                     if (remainingRing.isEmpty()) {
                         alarmPlayer.stop()
                         notifManager.cancel(AdminConfig.ALARM_NOTIFICATION_ID)
+                        lastNotifiedRingBatchKey = ""
                         MonitorStateHolder.isRinging = false
                         MonitorStateHolder.ringingOrderSummary = ""
                     }
                     broadcastState()
                 }
-                ensurePollLoopRunning()
+                ensureServiceKeepAlive()
                 triggerAsyncPoll()
                 return START_STICKY
             }
             else -> {
-                ensurePollLoopRunning()
+                ensureServiceKeepAlive()
                 triggerAsyncPoll()
                 return START_STICKY
             }
@@ -160,12 +201,82 @@ class OrderMonitorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        cancelWakePollAlarm()
         scheduler?.shutdownNow()
         scheduler = null
         alarmPlayer.stop()
+        releaseServiceCpuLock()
         MonitorStateHolder.isServiceRunning = false
         MonitorStateHolder.isRinging = false
         super.onDestroy()
+    }
+
+    private fun ensureServiceKeepAlive() {
+        acquireServiceCpuLock()
+        ensurePollLoopRunning()
+        scheduleNextWakePoll(12_000L)
+    }
+
+    private fun acquireServiceCpuLock() {
+        try {
+            if (serviceCpuLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FCCAdmin:MonitorServiceCpu")
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            serviceCpuLock = lock
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseServiceCpuLock() {
+        try {
+            if (serviceCpuLock?.isHeld == true) serviceCpuLock?.release()
+        } catch (_: Exception) {
+        } finally {
+            serviceCpuLock = null
+        }
+    }
+
+    private fun scheduleNextWakePoll(delayMs: Long) {
+        if (!prefs.getBoolean(AdminConfig.KEY_MONITOR_ENABLED, true)) return
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(this, WakePollReceiver::class.java).apply {
+                action = AdminConfig.ACTION_POLL_NOW
+            }
+            val pi = PendingIntent.getBroadcast(
+                this,
+                401,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelWakePollAlarm() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(this, WakePollReceiver::class.java).apply {
+                action = AdminConfig.ACTION_POLL_NOW
+            }
+            val pi = PendingIntent.getBroadcast(
+                this,
+                401,
+                intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (pi != null) am.cancel(pi)
+        } catch (_: Exception) {
+        }
     }
 
     private fun ensurePollLoopRunning() {
@@ -198,9 +309,31 @@ class OrderMonitorService : Service() {
         saveSilencedIds(set)
     }
 
+    @Suppress("DEPRECATION")
+    private fun acquireBriefWifiLock(): WifiManager.WifiLock? {
+        return try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm.createWifiLock(mode, "FCCAdmin:PollWifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun runPollSafely() {
         if (!pollInFlight.compareAndSet(false, true)) return
+        val wifiLock = acquireBriefWifiLock()
         try {
+            // Re-arm hardware wakeup alarm so screen-off Doze continues waking cleanly
+            scheduleNextWakePoll(12_000L)
+
             var ordersJson = fetchRecentOrdersJson()
             if (ordersJson == null) {
                 MonitorStateHolder.lastError = "Connection error checking orders"
@@ -208,7 +341,6 @@ class OrderMonitorService : Service() {
                 return
             }
 
-            // Reconcile recent pending PhonePe checkouts (throttled every 15s)
             val nowMs = System.currentTimeMillis()
             val twoHoursAgoMs = nowMs - 2L * 60L * 60L * 1000L
             var hasRecentPending = false
@@ -244,7 +376,13 @@ class OrderMonitorService : Service() {
                 if (!isPaid) continue
 
                 val ordStatus = o.optString("order_status", "").trim().lowercase(Locale.ROOT)
-                if (ordStatus.isNotEmpty() && ordStatus != "new") continue
+                if (ordStatus.isNotEmpty() && ordStatus != "new") {
+                    MonitorStateHolder.pendingAcceptUntilMs.remove(id)
+                    continue
+                }
+                val acceptGrace = MonitorStateHolder.pendingAcceptUntilMs[id] ?: 0L
+                if (acceptGrace > nowMs) continue
+                MonitorStateHolder.pendingAcceptUntilMs.remove(id)
 
                 val paidTs = parseIsoMillis(o.optString("paid_at", ""))
                 val createdTs = parseIsoMillis(o.optString("created_at", ""))
@@ -275,7 +413,6 @@ class OrderMonitorService : Service() {
                 )
             }
 
-            // Prune resolved IDs from silenced list
             val activeIdSet = activeNew.map { it.id }.toSet()
             val silenced = getSilencedIds()
             val prunedSilenced = silenced.filter { activeIdSet.contains(it) }.toSet()
@@ -288,6 +425,7 @@ class OrderMonitorService : Service() {
             val ringOn = isRingEnabled()
 
             MonitorStateHolder.ringEnabled = ringOn
+            MonitorStateHolder.alarmVolumeZero = alarmPlayer.isAlarmStreamZero()
             MonitorStateHolder.unacceptedOrderIds = activeNew.map { it.id }
             MonitorStateHolder.lastPollAtMs = System.currentTimeMillis()
             MonitorStateHolder.lastError = null
@@ -305,12 +443,24 @@ class OrderMonitorService : Service() {
                 MonitorStateHolder.ringingOrderIds = unmutedOrders.map { it.id }
                 MonitorStateHolder.ringingOrderSummary = summary
 
-                alarmPlayer.startLooping()
-                notifManager.notify(
-                    AdminConfig.ALARM_NOTIFICATION_ID,
-                    buildAlarmNotification(unmutedOrders, ringActive = true)
-                )
-            } else {
+                alarmPlayer.startLooping(testMode = false)
+
+                val batchKey = unmutedOrders.map { it.id }.sorted().joinToString(",")
+                if (batchKey != lastNotifiedRingBatchKey) {
+                    lastNotifiedRingBatchKey = batchKey
+                    wakeScreenForIncomingOrder()
+                    notifManager.notify(
+                        AdminConfig.ALARM_NOTIFICATION_ID,
+                        buildAlarmNotification(unmutedOrders, ringActive = true, isTest = false)
+                    )
+                    launchIncomingCallActivityIfPossible(
+                        first,
+                        unmutedOrders.map { it.id },
+                        isTest = false
+                    )
+                }
+            } else if (!alarmPlayer.isTestMode) {
+                lastNotifiedRingBatchKey = ""
                 if (alarmPlayer.isPlaying || MonitorStateHolder.isRinging) {
                     alarmPlayer.stop()
                 }
@@ -321,11 +471,10 @@ class OrderMonitorService : Service() {
                 if (activeNew.isEmpty()) {
                     notifManager.cancel(AdminConfig.ALARM_NOTIFICATION_ID)
                 } else if (!ringOn && unmutedOrders.any { !shownHeadsUpIds.contains(it.id) }) {
-                    // Ring disabled by user -> post single visual alert without looping alarm audio
                     unmutedOrders.forEach { shownHeadsUpIds.add(it.id) }
                     notifManager.notify(
                         AdminConfig.ALARM_NOTIFICATION_ID,
-                        buildAlarmNotification(unmutedOrders, ringActive = false)
+                        buildAlarmNotification(unmutedOrders, ringActive = false, isTest = false)
                     )
                 } else if (unmutedOrders.isEmpty()) {
                     notifManager.cancel(AdminConfig.ALARM_NOTIFICATION_ID)
@@ -341,7 +490,70 @@ class OrderMonitorService : Service() {
             MonitorStateHolder.lastError = e.message ?: "Monitor error"
             broadcastState()
         } finally {
+            try {
+                if (wifiLock?.isHeld == true) wifiLock.release()
+            } catch (_: Exception) {
+            }
             pollInFlight.set(false)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenForIncomingOrder() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (!pm.isInteractive) {
+                val screenLock = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "FCCAdmin:IncomingOrderScreenWake"
+                )
+                screenLock.setReferenceCounted(false)
+                screenLock.acquire(15_000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildIncomingCallIntent(
+        first: PendingRingOrder,
+        orderIds: List<String>,
+        isTest: Boolean
+    ): Intent {
+        val title = if (isTest) {
+            "TEST LOCK-SCREEN ORDER CALL"
+        } else if (orderIds.size == 1) {
+            "INCOMING PAID ORDER"
+        } else {
+            "${orderIds.size} NEW PAID ORDERS!"
+        }
+        return Intent(this, IncomingOrderActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putStringArrayListExtra(AdminConfig.EXTRA_ORDER_IDS, ArrayList(orderIds))
+            putExtra(AdminConfig.EXTRA_ORDER_TITLE, title)
+            putExtra(AdminConfig.EXTRA_ORDER_CUSTOMER, first.customerName)
+            putExtra(AdminConfig.EXTRA_ORDER_AREA, first.area)
+            putExtra(AdminConfig.EXTRA_ORDER_ITEMS, first.itemsSummary)
+            putExtra(AdminConfig.EXTRA_ORDER_AMOUNT, "₹${first.totalAmount.toInt()}")
+            putExtra(AdminConfig.EXTRA_IS_TEST, isTest)
+        }
+    }
+
+    private fun launchIncomingCallActivityIfPossible(
+        first: PendingRingOrder,
+        orderIds: List<String>,
+        isTest: Boolean
+    ) {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val screenOff = pm != null && !pm.isInteractive
+            if (screenOff || isTest) {
+                startActivity(buildIncomingCallIntent(first, orderIds, isTest))
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -423,16 +635,18 @@ class OrderMonitorService : Service() {
             "Background Order Monitor",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps FCC Admin listening for new paid orders even when closed"
+            description = "Keeps FCC Admin listening for new paid orders even when screen is off or app is closed"
             setShowBadge(false)
             setSound(null, null)
         }
         val alarmChannel = NotificationChannel(
             AdminConfig.CHANNEL_ALARM_ID,
-            "New Paid Order Alerts",
+            "Incoming Paid Order Calls",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Urgent alert notification when a paid order needs acceptance"
+            description = "Full-screen urgent call-style alerts for new paid orders"
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setBypassDnd(true)
             setSound(null, null)
             enableVibration(false)
         }
@@ -455,7 +669,7 @@ class OrderMonitorService : Service() {
         val sub = if (unacceptedCount > 0) {
             "$unacceptedCount new order(s) waiting acceptance • $ringTag"
         } else {
-            "Listening for paid orders every 10s • $ringTag"
+            "Screen-off monitor active (10s) • $ringTag"
         }
 
         return NotificationCompat.Builder(this, AdminConfig.CHANNEL_MONITOR_ID)
@@ -471,23 +685,32 @@ class OrderMonitorService : Service() {
 
     private fun buildAlarmNotification(
         orders: List<PendingRingOrder>,
-        ringActive: Boolean
+        ringActive: Boolean,
+        isTest: Boolean
     ): Notification {
         val first = orders.first()
         val idsList = ArrayList(orders.map { it.id })
 
-        val openIntent = Intent(this, MainActivity::class.java).apply {
+        val incomingCallIntent = buildIncomingCallIntent(first, idsList, isTest)
+        val fullScreenPi = PendingIntent.getActivity(
+            this,
+            14,
+            incomingCallIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val openMainIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        val openPi = PendingIntent.getActivity(
+        val openMainPi = PendingIntent.getActivity(
             this,
             11,
-            openIntent,
+            openMainIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val acceptIntent = Intent(this, NotificationActionReceiver::class.java).apply {
-            action = AdminConfig.ACTION_ACCEPT_ORDERS
+            action = if (isTest) AdminConfig.ACTION_SILENCE_RING else AdminConfig.ACTION_ACCEPT_ORDERS
             putStringArrayListExtra(AdminConfig.EXTRA_ORDER_IDS, idsList)
         }
         val acceptPi = PendingIntent.getBroadcast(
@@ -508,7 +731,9 @@ class OrderMonitorService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (orders.size == 1) {
+        val title = if (isTest) {
+            "Test Order Call • ₹${first.totalAmount.toInt()}"
+        } else if (orders.size == 1) {
             "New Paid Order • ₹${first.totalAmount.toInt()}"
         } else {
             "${orders.size} New Paid Orders Waiting!"
@@ -520,7 +745,13 @@ class OrderMonitorService : Service() {
             if (first.itemsSummary.isNotEmpty()) append("\n${first.itemsSummary}")
         }
 
-        val acceptLabel = if (orders.size == 1) "Accept Order" else "Accept All (${orders.size})"
+        val acceptLabel = if (isTest) {
+            "Stop Test"
+        } else if (orders.size == 1) {
+            "Accept Order"
+        } else {
+            "Accept All (${orders.size})"
+        }
 
         val builder = NotificationCompat.Builder(this, AdminConfig.CHANNEL_ALARM_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -528,16 +759,17 @@ class OrderMonitorService : Service() {
             .setContentText(bodyLines)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bodyLines))
             .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(ringActive)
             .setAutoCancel(!ringActive)
             .setOnlyAlertOnce(false)
-            .setContentIntent(openPi)
+            .setContentIntent(if (ringActive) fullScreenPi else openMainPi)
             .addAction(0, acceptLabel, acceptPi)
 
         if (ringActive) {
             builder.addAction(0, "Silence", silencePi)
-            builder.setFullScreenIntent(openPi, true)
+            builder.setFullScreenIntent(fullScreenPi, true)
         }
 
         return builder.build()

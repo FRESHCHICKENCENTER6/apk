@@ -25,6 +25,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
         }
 
         if (action == AdminConfig.ACTION_ACCEPT_ORDERS && orderIds.isNotEmpty()) {
+            val graceUntil = System.currentTimeMillis() + 8_000L
+            for (id in orderIds) {
+                MonitorStateHolder.pendingAcceptUntilMs[id] = graceUntil
+            }
             // Stop sound immediately, then patch order_status = 'preparing' on Supabase
             val silenceFirst = Intent(context, OrderMonitorService::class.java).apply {
                 this.action = AdminConfig.ACTION_POLL_NOW

@@ -12,6 +12,8 @@ abstract class RingBridgeService {
 
   Future<void> testRing();
 
+  Future<void> scheduleDelayedTestCall({int delaySeconds = 5});
+
   Future<void> silenceCurrentRing(List<String> orderIds);
 
   Future<void> notifyOrderAccepted(String orderId);
@@ -19,6 +21,8 @@ abstract class RingBridgeService {
   Future<void> triggerPollNow();
 
   Future<void> requestBatteryOptimization();
+
+  Future<void> requestFullScreenIntentPermission();
 
   Future<bool> requestNotificationPermission();
 }
@@ -70,6 +74,16 @@ class AndroidRingBridgeService implements RingBridgeService {
   }
 
   @override
+  Future<void> scheduleDelayedTestCall({int delaySeconds = 5}) async {
+    try {
+      await _channel.invokeMethod<Object?>(
+        'scheduleDelayedTestCall',
+        {'delaySeconds': delaySeconds},
+      );
+    } catch (_) {}
+  }
+
+  @override
   Future<void> silenceCurrentRing(List<String> orderIds) async {
     try {
       await _channel.invokeMethod<Object?>('silenceCurrentRing', {'orderIds': orderIds});
@@ -94,6 +108,13 @@ class AndroidRingBridgeService implements RingBridgeService {
   Future<void> requestBatteryOptimization() async {
     try {
       await _channel.invokeMethod<Object?>('requestBatteryOptimization');
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> requestFullScreenIntentPermission() async {
+    try {
+      await _channel.invokeMethod<Object?>('requestFullScreenIntentPermission');
     } catch (_) {}
   }
 

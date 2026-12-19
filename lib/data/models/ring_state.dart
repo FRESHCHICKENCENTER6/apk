@@ -9,6 +9,8 @@ class RingMonitorState {
     this.unacceptedOrderIds = const [],
     this.hasNotifPermission = true,
     this.isBatteryIgnored = true,
+    this.canUseFullScreenIntent = true,
+    this.alarmVolumeZero = false,
     this.lastError,
   });
 
@@ -21,6 +23,8 @@ class RingMonitorState {
   final List<String> unacceptedOrderIds;
   final bool hasNotifPermission;
   final bool isBatteryIgnored;
+  final bool canUseFullScreenIntent;
+  final bool alarmVolumeZero;
   final String? lastError;
 
   RingMonitorState copyWith({
@@ -33,6 +37,8 @@ class RingMonitorState {
     List<String>? unacceptedOrderIds,
     bool? hasNotifPermission,
     bool? isBatteryIgnored,
+    bool? canUseFullScreenIntent,
+    bool? alarmVolumeZero,
     String? lastError,
   }) {
     return RingMonitorState(
@@ -45,6 +51,8 @@ class RingMonitorState {
       unacceptedOrderIds: unacceptedOrderIds ?? this.unacceptedOrderIds,
       hasNotifPermission: hasNotifPermission ?? this.hasNotifPermission,
       isBatteryIgnored: isBatteryIgnored ?? this.isBatteryIgnored,
+      canUseFullScreenIntent: canUseFullScreenIntent ?? this.canUseFullScreenIntent,
+      alarmVolumeZero: alarmVolumeZero ?? this.alarmVolumeZero,
       lastError: lastError ?? this.lastError,
     );
   }
@@ -67,6 +75,8 @@ class RingMonitorState {
       unacceptedOrderIds: toStringList(map['unacceptedOrderIds']),
       hasNotifPermission: map['hasNotifPermission'] != false,
       isBatteryIgnored: map['isBatteryIgnored'] != false,
+      canUseFullScreenIntent: map['canUseFullScreenIntent'] != false,
+      alarmVolumeZero: map['alarmVolumeZero'] == true,
       lastError: map['lastError']?.toString(),
     );
   }

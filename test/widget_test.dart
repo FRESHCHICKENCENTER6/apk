@@ -76,10 +76,16 @@ class FakeRingBridgeService implements RingBridgeService {
   }
 
   @override
+  Future<void> scheduleDelayedTestCall({int delaySeconds = 5}) async {}
+
+  @override
   Future<void> triggerPollNow() async {}
 
   @override
   Future<void> requestBatteryOptimization() async {}
+
+  @override
+  Future<void> requestFullScreenIntentPermission() async {}
 
   @override
   Future<bool> requestNotificationPermission() async => true;
